@@ -7,9 +7,13 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import open from 'open';
 
-dotenv.config();
-
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Load this server's own .env regardless of the host process's working
+// directory, so credentials resolve when an MCP client launches us from a
+// different cwd. This is also the file we write back to on token rotation.
+dotenv.config({ path: path.join(__dirname, '..', '..', '.env') });
+
 const client_id = process.env.QUICKBOOKS_CLIENT_ID;
 const client_secret = process.env.QUICKBOOKS_CLIENT_SECRET;
 const refresh_token = process.env.QUICKBOOKS_REFRESH_TOKEN;
@@ -186,9 +190,23 @@ class QuickbooksClient {
     try {
       // At this point we know refreshToken is not undefined
       const authResponse = await this.oauthClient.refreshUsingToken(this.refreshToken);
-      
+
       this.accessToken = authResponse.token.access_token;
-      
+
+      // Intuit rotates the refresh token on each refresh. Persist the new value
+      // so it survives restarts — refresh tokens expire after 100 days of disuse,
+      // and without this every cold start would keep reusing the original token
+      // until it silently went stale.
+      const rotatedRefreshToken = (authResponse.token as { refresh_token?: string }).refresh_token;
+      if (rotatedRefreshToken && rotatedRefreshToken !== this.refreshToken) {
+        this.refreshToken = rotatedRefreshToken;
+        try {
+          this.saveTokensToEnv();
+        } catch (err) {
+          console.error('Failed to persist rotated QuickBooks refresh token:', err);
+        }
+      }
+
       // Calculate expiry time
       const expiresIn = authResponse.token.expires_in || 3600; // Default to 1 hour
       this.accessTokenExpiry = new Date(Date.now() + expiresIn * 1000);
